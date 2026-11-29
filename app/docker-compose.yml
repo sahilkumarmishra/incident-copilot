@@ -1,0 +1,14 @@
+# The plan for our whole app: which containers to run and how they connect.
+# Today it has only the gateway. We add orders, payments, delivery and Postgres next.
+
+services:
+  gateway:
+    build: ./gateway          # build using app/gateway/Dockerfile
+    ports:
+      - "8000:8000"           # Mac port 8000 -> container port 8000
+    mem_limit: 256m           # keep it light: our Mac has only 8 GB RAM
+    healthcheck:              # Docker knocks on /health every 10 s
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
