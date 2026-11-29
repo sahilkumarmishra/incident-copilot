@@ -1,0 +1,15 @@
+# Secrets - never upload these
+.env
+
+# Python junk
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Mac junk
+.DS_Store
+
+# Big generated data
+chroma_db/
+eval/results/*.jsonl
