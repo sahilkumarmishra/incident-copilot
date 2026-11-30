@@ -1,14 +1,56 @@
-# The plan for our whole app: which containers to run and how they connect.
-# Today it has only the gateway. We add orders, payments, delivery and Postgres next.
+# The floor plan of our restaurant: which containers run and how they connect.
+# So far: gateway -> orders -> postgres. Payments and delivery come next.
 
 services:
   gateway:
-    build: ./gateway          # build using app/gateway/Dockerfile
+    build:
+      context: .                     # build from app/ so it can use common/
+      dockerfile: gateway/Dockerfile
     ports:
-      - "8000:8000"           # Mac port 8000 -> container port 8000
-    mem_limit: 256m           # keep it light: our Mac has only 8 GB RAM
-    healthcheck:              # Docker knocks on /health every 10 s
+      - "8000:8000"                  # only the gateway is open to your Mac
+    environment:
+      ORDERS_URL: http://orders:8000
+    depends_on:
+      - orders
+    mem_limit: 256m
+    healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 10s
       timeout: 3s
       retries: 3
+
+  orders:
+    build:
+      context: .
+      dockerfile: orders/Dockerfile
+    environment:
+      # Local practice database only - not a real secret
+      DATABASE_URL: postgresql://shop:shop_password@postgres:5432/shop?connect_timeout=3
+      DB_POOL_SIZE: "5"
+    depends_on:
+      postgres:
+        condition: service_healthy   # wait until the database is ready
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  postgres:
+    image: postgres:16-alpine        # small official image, works on Apple Silicon
+    environment:
+      POSTGRES_USER: shop
+      POSTGRES_PASSWORD: shop_password
+      POSTGRES_DB: shop
+    volumes:
+      - pgdata:/var/lib/postgresql/data   # keeps orders saved between restarts
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shop -d shop"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:

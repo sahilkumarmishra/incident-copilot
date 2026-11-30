@@ -1,79 +1,69 @@
 """
-Gateway service - the "reception desk" of our food-ordering app.
+Gateway service - the "reception desk".
 
-Every request from a customer comes here first. Later, the gateway will
-pass orders on to the orders, payments and delivery services.
-For now it does two things:
-  1. Answers "are you alive?" at /health
-  2. Writes one JSON log line for every request, with a request_id
+Customers talk only to the gateway. It passes their order to the orders
+service, along with the same token number (X-Request-ID).
 """
-import json
-import logging
-import time
-import uuid
+import os
+from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+import httpx
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from common.observability import JsonLogger, install_request_logging, request_id_var
 
 SERVICE_NAME = "gateway"
+ORDERS_URL = os.getenv("ORDERS_URL", "http://orders:8000")
+
+log = JsonLogger(SERVICE_NAME)
+http = None  # one shared HTTP client, created when the app starts
 
 
-# ---------- Logging: one JSON line per event ----------
-class JsonFormatter(logging.Formatter):
-    """Turns each log message into one line of JSON, so a program can read it later."""
-
-    def format(self, record):
-        log = {
-            "time": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(record.created)),
-            "service": SERVICE_NAME,
-            "level": record.levelname,
-            "message": record.getMessage(),
-        }
-        # Extra fields (request_id, path, status...) are added if we passed them in
-        log.update(getattr(record, "fields", {}))
-        return json.dumps(log)
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global http
+    http = httpx.AsyncClient(timeout=5.0)   # give up on other services after 5 seconds
+    log.info("gateway started", orders_url=ORDERS_URL)
+    yield
+    await http.aclose()
 
 
-handler = logging.StreamHandler()          # print logs to the screen (Docker collects them)
-handler.setFormatter(JsonFormatter())
-logger = logging.getLogger(SERVICE_NAME)
-logger.addHandler(handler)
-logger.setLevel(logging.INFO)
+app = FastAPI(title="Gateway", lifespan=lifespan)
+install_request_logging(app, log)
 
 
-app = FastAPI(title="Gateway")
+class OrderIn(BaseModel):
+    customer: str
+    item: str
+    quantity: int = Field(ge=1, le=20)
 
 
-# ---------- Middleware: runs around EVERY request ----------
-@app.middleware("http")
-async def add_request_id_and_log(request: Request, call_next):
-    # Use the caller's token number if they sent one, otherwise make a new one
-    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
-    start = time.time()
-
-    response = await call_next(request)      # let the actual endpoint do its work
-
-    duration_ms = round((time.time() - start) * 1000, 1)
-    response.headers["X-Request-ID"] = request_id   # hand the token back to the caller
-    logger.info(
-        "request handled",
-        extra={"fields": {
-            "request_id": request_id,
-            "method": request.method,
-            "path": request.url.path,
-            "status": response.status_code,
-            "duration_ms": duration_ms,
-        }},
-    )
-    return response
-
-
-# ---------- Endpoints ----------
 @app.get("/health")
-def health():
-    """Docker and our tools knock here to check the service is alive."""
+async def health():
+    """Shallow check: 'is this program running?'"""
     return {"status": "ok", "service": SERVICE_NAME}
 
 
-@app.get("/")
-def home():
-    return {"message": "Welcome to the food-ordering gateway"}
+@app.post("/orders")
+async def place_order(order: OrderIn):
+    """Customer places an order -> forward it to the orders service."""
+    try:
+        resp = await http.post(
+            f"{ORDERS_URL}/orders",
+            json=order.model_dump(),
+            headers={"X-Request-ID": request_id_var.get()},   # pass the token along
+        )
+    except httpx.HTTPError as exc:
+        log.error("could not reach orders service",
+                  error=type(exc).__name__, detail=str(exc)[:300])
+        return JSONResponse(status_code=502, content={"error": "orders service unreachable"})
+
+    if resp.status_code >= 400:
+        log.warning("orders service returned an error", upstream_status=resp.status_code)
+    try:
+        body = resp.json()
+    except ValueError:
+        body = {"error": resp.text[:200]}
+    return JSONResponse(status_code=resp.status_code, content=body)
